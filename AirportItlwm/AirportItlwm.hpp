@@ -270,6 +270,7 @@ public:
     uint8_t power_state;
     struct ieee80211_node *fNextNodeToSend;
     bool fScanResultWrapping;
+    bool fWaitingDirectedScan;
     IOTimerEventSource *scanSource;
     
     u_int32_t current_authtype_lower;

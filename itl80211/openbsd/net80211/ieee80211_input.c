@@ -2151,11 +2151,16 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
      * a non-zero-length SSID filled with zeroes that we may have
      * received earlier in a beacon.
      */
-    if (ssid[1] != 0 && ni->ni_essid[0] == '\0') {
+    if (ssid[1] != 0 && ssid[2] != '\0' && ni->ni_essid[0] == '\0') {
         ni->ni_esslen = ssid[1];
         memset(ni->ni_essid, 0, sizeof(ni->ni_essid));
         /* we know that ssid[1] <= IEEE80211_NWID_LEN */
         memcpy(ni->ni_essid, &ssid[2], ssid[1]);
+        if (isprobe) {
+            XYLog("%s: revealed hidden ssid=[%.*s] bssid=%s chan=%u\n",
+                  __func__, ni->ni_esslen, ni->ni_essid,
+                  ether_sprintf((u_int8_t *)wh->i_addr3), chan);
+        }
     }
     IEEE80211_ADDR_COPY(ni->ni_bssid, wh->i_addr3);
     if (ic->ic_state == IEEE80211_S_SCAN &&
