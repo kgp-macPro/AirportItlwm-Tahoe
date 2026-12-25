@@ -475,6 +475,7 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
 void AirportItlwm::fakeScanDone(OSObject *owner, IOTimerEventSource *sender)
 {
     AirportItlwm *that = (AirportItlwm *)owner;
+    that->fWaitingDirectedScan = false;
     that->getNetworkInterface()->postMessage(APPLE80211_M_SCAN_DONE);
 }
 

@@ -497,6 +497,17 @@ struct ieee80211com {
 	u_int8_t		ic_des_essid[IEEE80211_NWID_LEN];
 	struct ieee80211_channel *ic_des_chan;	/* desired channel */
 	u_int8_t		ic_des_bssid[IEEE80211_ADDR_LEN];
+#define IEEE80211_DIRECT_SCAN_MAX_SSIDS 10
+#define IEEE80211_DIRECT_SCAN_MAX_CHANS 67
+	struct {
+		u_int8_t len;
+		u_int8_t ssid[IEEE80211_NWID_LEN];
+	} ic_direct_scan_ssids[IEEE80211_DIRECT_SCAN_MAX_SSIDS];
+	u_int8_t		ic_direct_scan_ssid_count;
+	u_int8_t		ic_direct_scan_nchans;
+	u_int8_t		ic_direct_scan_chans[IEEE80211_DIRECT_SCAN_MAX_CHANS];
+	int64_t			ic_direct_scan_ts;
+	u_int8_t		ic_direct_scan_active;
 #ifdef USE_APPLE_SUPPLICANT
 	u_int8_t		ic_rsn_ie_override[257];
 #endif

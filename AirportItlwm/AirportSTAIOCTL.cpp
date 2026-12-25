@@ -1261,11 +1261,18 @@ eventHandler(struct ieee80211com *ic, int msgCode, void *data)
         case IEEE80211_EVT_STA_DEAUTH:
             interface->postMessage(APPLE80211_M_DEAUTH_RECEIVED);
             break;
-#if 0
-        case IEEE80211_EVT_SCAN_DONE:
-            interface->postMessage(APPLE80211_M_SCAN_DONE);
+        case IEEE80211_EVT_SCAN_DONE: {
+            AirportItlwm *that = OSDynamicCast(AirportItlwm, interface->getController());
+            if (that && that->fWaitingDirectedScan) {
+                that->fWaitingDirectedScan = false;
+                if (that->scanSource) {
+                    that->scanSource->cancelTimeout();
+                    that->scanSource->setTimeoutMS(1);
+                    that->scanSource->enable();
+                }
+            }
             break;
-#endif
+        }
         default:
             break;
     }
@@ -1384,27 +1391,115 @@ getRADIO_INFO(OSObject *object, struct apple80211_radio_info_data* md)
     return kIOReturnSuccess;
 }
 
+static bool
+airportHasScanNodeForSSID(struct ieee80211com *ic, const uint8_t *ssid, uint8_t len)
+{
+    struct ieee80211_node *ni = RB_MIN(ieee80211_tree, &ic->ic_tree);
+    for (; ni != NULL; ni = RB_NEXT(ieee80211_tree, &ic->ic_tree, ni)) {
+        if (ni->ni_esslen == len && memcmp(ni->ni_essid, ssid, len) == 0)
+            return true;
+    }
+    return false;
+}
+
+static IOReturn
+airportAbortBgScanGated(OSObject *owner, void *arg0, void *, void *, void *)
+{
+    ItlIwx *iwx = static_cast<ItlIwx *>(arg0);
+    if (iwx)
+        iwx->abortBgScanForDirectedScan();
+    return kIOReturnSuccess;
+}
+
+static bool
+airportPrepareDirectedScan(AirportItlwm *self,
+                           ItlHalService *hal,
+                           struct ieee80211com *ic,
+                           const uint8_t ssids[][IEEE80211_NWID_LEN],
+                           const uint8_t ssid_lens[],
+                           uint8_t ssid_count,
+                           const struct apple80211_channel *chans,
+                           uint32_t num_channels)
+{
+    bool allFound = true;
+    for (uint8_t i = 0; i < ssid_count; i++) {
+        if (!airportHasScanNodeForSSID(ic, ssids[i], ssid_lens[i])) {
+            allFound = false;
+            break;
+        }
+    }
+    if (allFound)
+        return false;
+
+    if (ic->ic_state == IEEE80211_S_RUN && (ic->ic_flags & IEEE80211_F_BGSCAN)) {
+        if (auto *iwx = OSDynamicCast(ItlIwx, hal)) {
+            if (self->getWorkLoop() && self->getWorkLoop()->inGate())
+                iwx->abortBgScanForDirectedScan();
+            else if (self->getCommandGate())
+                self->getCommandGate()->runAction(airportAbortBgScanGated, iwx);
+        }
+    }
+
+    struct timeval tv;
+    microtime(&tv);
+    ic->ic_direct_scan_ssid_count = ssid_count;
+    for (uint8_t i = 0; i < ssid_count; i++) {
+        ic->ic_direct_scan_ssids[i].len = ssid_lens[i];
+        memset(ic->ic_direct_scan_ssids[i].ssid, 0, IEEE80211_NWID_LEN);
+        memcpy(ic->ic_direct_scan_ssids[i].ssid, ssids[i], ssid_lens[i]);
+    }
+    ic->ic_direct_scan_nchans = 0;
+    if (chans != NULL && num_channels > 0) {
+        uint32_t lim = MIN(num_channels, (uint32_t)IEEE80211_DIRECT_SCAN_MAX_CHANS);
+        for (uint32_t i = 0; i < lim; i++) {
+            if (chans[i].channel > 0 && chans[i].channel <= 255)
+                ic->ic_direct_scan_chans[ic->ic_direct_scan_nchans++] = (uint8_t)chans[i].channel;
+        }
+    }
+    ic->ic_direct_scan_ts = tv.tv_sec;
+    ic->ic_direct_scan_active = 1;
+
+    XYLog("AirportItlwm: directed scan req count=%u first=[%.*s] nchans=%u state=%d flags=0x%x\n",
+          ssid_count, ssid_lens[0], (const char *)ssids[0],
+          ic->ic_direct_scan_nchans, ic->ic_state, ic->ic_flags);
+
+    if (ic->ic_state == IEEE80211_S_RUN) {
+        ieee80211_begin_cache_bgscan(&ic->ic_ac.ac_if);
+        return (ic->ic_flags & IEEE80211_F_BGSCAN) != 0;
+    }
+    return ic->ic_state == IEEE80211_S_SCAN;
+}
+
 IOReturn AirportItlwm::
 setSCAN_REQ(OSObject *object,
                             struct apple80211_scan_data *sd)
 {
     struct ieee80211com *ic = fHalService->get80211Controller();
-#if 0
-    XYLog("%s Type: %u BSS Type: %u PHY Mode: %u Dwell time: %u Rest time: %u Num channels: %u SSID: %s BSSID: %s\n",
-          __FUNCTION__,
-          sd->scan_type,
-          sd->bss_type,
-          sd->phy_mode,
-          sd->dwell_time,
-          sd->rest_time,
-          sd->num_channels,
-          sd->ssid,
-          ether_sprintf(sd->bssid.octet));
-#endif
     if (fScanResultWrapping)
         return 22;
     if (ic->ic_state <= IEEE80211_S_INIT)
         return 22;
+    if (sd && sd->ssid_len > 0 && sd->ssid_len <= IEEE80211_NWID_LEN && sd->ssid[0] != '\0') {
+        uint8_t ssids[1][IEEE80211_NWID_LEN];
+        uint8_t lens[1];
+        memset(ssids, 0, sizeof(ssids));
+        memcpy(ssids[0], sd->ssid, sd->ssid_len);
+        lens[0] = (uint8_t)sd->ssid_len;
+        if (airportPrepareDirectedScan(this, fHalService, ic, ssids, lens, 1,
+                                       sd->channels, sd->num_channels)) {
+            fWaitingDirectedScan = true;
+            if (scanSource) {
+                scanSource->setTimeoutMS(1500);
+                scanSource->enable();
+            }
+            return kIOReturnSuccess;
+        }
+        if (scanSource) {
+            scanSource->setTimeoutMS(100);
+            scanSource->enable();
+        }
+        return kIOReturnSuccess;
+    }
     if (sd->scan_type == APPLE80211_SCAN_TYPE_FAST || sd->scan_type == APPLE80211_SCAN_TYPE_PASSIVE) {
         if (scanSource) {
             scanSource->setTimeoutMS(100);
@@ -1424,25 +1519,41 @@ IOReturn AirportItlwm::
 setSCAN_REQ_MULTIPLE(OSObject *object, struct apple80211_scan_multiple_data *sd)
 {
     struct ieee80211com *ic = fHalService->get80211Controller();
-#if 0
-    int i;
-    XYLog("%s Type: %u SSID Count: %u BSSID Count: %u PHY Mode: %u Dwell time: %u Rest time: %u Num channels: %u Unk: %u\n",
-          __FUNCTION__,
-          sd->scan_type,
-          sd->ssid_count,
-          sd->bssid_count,
-          sd->phy_mode,
-          sd->dwell_time,
-          sd->rest_time,
-          sd->num_channels,
-          sd->unk_2);
-    for (i = 0; i < sd->ssid_count; i++)
-        XYLog("%s index=%d ssid=%s ssid_len=%d\n", __FUNCTION__, i, sd->ssids[i].ssid_bytes, sd->ssids[i].ssid_len);
-#endif
     if (fScanResultWrapping)
         return 22;
     if (ic->ic_state <= IEEE80211_S_INIT)
         return 22;
+    if (sd && sd->ssid_count > 0) {
+        uint8_t ssids[IEEE80211_DIRECT_SCAN_MAX_SSIDS][IEEE80211_NWID_LEN];
+        uint8_t lens[IEEE80211_DIRECT_SCAN_MAX_SSIDS];
+        uint8_t count = 0;
+        uint32_t lim = MIN(sd->ssid_count, (uint32_t)IEEE80211_DIRECT_SCAN_MAX_SSIDS);
+        memset(ssids, 0, sizeof(ssids));
+        for (uint32_t i = 0; i < lim; i++) {
+            uint32_t slen = sd->ssids[i].ssid_len;
+            if (slen > 0 && slen <= IEEE80211_NWID_LEN && sd->ssids[i].ssid_bytes[0] != '\0') {
+                memcpy(ssids[count], sd->ssids[i].ssid_bytes, slen);
+                lens[count] = (uint8_t)slen;
+                count++;
+            }
+        }
+        if (count > 0) {
+            if (airportPrepareDirectedScan(this, fHalService, ic, ssids, lens, count,
+                                           sd->channels, sd->num_channels)) {
+                fWaitingDirectedScan = true;
+                if (scanSource) {
+                    scanSource->setTimeoutMS(1500);
+                    scanSource->enable();
+                }
+                return kIOReturnSuccess;
+            }
+            if (scanSource) {
+                scanSource->setTimeoutMS(100);
+                scanSource->enable();
+            }
+            return kIOReturnSuccess;
+        }
+    }
     ieee80211_begin_cache_bgscan(&ic->ic_ac.ac_if);
     if (scanSource) {
         scanSource->setTimeoutMS(100);

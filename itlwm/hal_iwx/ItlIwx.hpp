@@ -653,6 +653,7 @@ public:
     uint64_t fZc19Health[32]={}, fZc19Miss=0, fZc19PublishFail=0;
     static IOReturn zc19Snapshot(OSObject*,void*,void*,void*,void*);
     void zc19Publish();
+    int abortBgScanForDirectedScan();
 
     // 2M: a coalesced software event on the SAME workloop as mainCommandGate.
     // The lock protects event lifetime/signalling only; never held across gates.

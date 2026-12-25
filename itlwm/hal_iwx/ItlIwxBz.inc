@@ -3891,42 +3891,68 @@ iwx_bz_port_umac_scan_fill_channels(struct iwx_softc *sc,
         max_channels > IWX_SCAN_MAX_NUM_CHANS_V3)
         max_channels = IWX_SCAN_MAX_NUM_CHANS_V3;
 
-    for (nchan = 0, c = &ic->ic_channels[1];
-         c <= &ic->ic_channels[IEEE80211_CHAN_MAX] &&
-         nchan < max_channels;
-         c++) {
-        uint8_t channel_num;
+    const bool hasDirectSsids = (ic->ic_direct_scan_active &&
+                                 ic->ic_direct_scan_ssid_count > 0);
+    const bool filterChans = (hasDirectSsids && ic->ic_direct_scan_nchans > 0);
+    const uint32_t ssidMask = (n_ssids <= 0) ? 0U :
+        ((n_ssids >= 20) ? 0xFFFFFU : ((1U << n_ssids) - 1U));
 
-        if (c->ic_flags == 0)
-            continue;
-        /* The current net80211 port has no 6 GHz scan representation. Do
-         * not mislabel a future/unknown band as 5 GHz in a v17 request. */
-        if (scan_ver == 17 && !IEEE80211_IS_CHAN_2GHZ(c) &&
-            !IEEE80211_IS_CHAN_5GHZ(c))
-            continue;
+    for (int pass = filterChans ? 0 : 1; pass < 2; pass++) {
+        struct iwx_scan_channel_cfg_umac *out = chan;
+        nchan = 0;
+        for (c = &ic->ic_channels[1];
+             c <= &ic->ic_channels[IEEE80211_CHAN_MAX] &&
+             nchan < max_channels;
+             c++) {
+            uint8_t channel_num;
 
-        channel_num = ieee80211_mhz2ieee(c->ic_freq, 0);
-        if ((scan_ver >= 14 && scan_ver != IWX_FW_CMD_VER_UNKNOWN) ||
-            isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER)) {
-            chan->v2.channel_num = channel_num;
-            const uint8_t band = IEEE80211_IS_CHAN_2GHZ(c) ?
-                IWX_PHY_BAND_24 : IWX_PHY_BAND_5;
-            if (scan_ver == 17)
-                chan->flags = htole32((uint32_t)band << IWX_CHAN_CFG_FLAGS_BAND_POS);
-            else
-                chan->v2.band = band;
-            chan->v2.iter_count = 1;
-            chan->v2.iter_interval = 0;
-        } else {
-            chan->v1.channel_num = channel_num;
-            chan->v1.iter_count = 1;
-            chan->v1.iter_interval = htole16(0);
+            if (c->ic_flags == 0)
+                continue;
+            /* The current net80211 port has no 6 GHz scan representation. Do
+             * not mislabel a future/unknown band as 5 GHz in a v17 request. */
+            if (scan_ver == 17 && !IEEE80211_IS_CHAN_2GHZ(c) &&
+                !IEEE80211_IS_CHAN_5GHZ(c))
+                continue;
+
+            channel_num = ieee80211_mhz2ieee(c->ic_freq, 0);
+            if (pass == 0) {
+                bool match = false;
+                for (uint8_t ci = 0; ci < ic->ic_direct_scan_nchans; ci++) {
+                    if (ic->ic_direct_scan_chans[ci] == channel_num) {
+                        match = true;
+                        break;
+                    }
+                }
+                if (!match)
+                    continue;
+            }
+            if ((scan_ver >= 14 && scan_ver != IWX_FW_CMD_VER_UNKNOWN) ||
+                isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER)) {
+                out->v2.channel_num = channel_num;
+                const uint8_t band = IEEE80211_IS_CHAN_2GHZ(c) ?
+                    IWX_PHY_BAND_24 : IWX_PHY_BAND_5;
+                if (scan_ver == 17)
+                    out->flags = htole32((uint32_t)band << IWX_CHAN_CFG_FLAGS_BAND_POS);
+                else {
+                    out->flags = 0;
+                    out->v2.band = band;
+                }
+                out->v2.iter_count = 1;
+                out->v2.iter_interval = 0;
+            } else {
+                out->flags = 0;
+                out->v1.channel_num = channel_num;
+                out->v1.iter_count = 1;
+                out->v1.iter_interval = htole16(0);
+            }
+
+            if (ssidMask != 0 && (!bgscan || hasDirectSsids))
+                out->flags |= htole32(ssidMask);
+            out++;
+            nchan++;
         }
-
-        if (n_ssids != 0 && !bgscan)
-            chan->flags |= htole32(1 << 0); /* select SSID 0 */
-        chan++;
-        nchan++;
+        if (nchan > 0)
+            break;
     }
 
     return nchan;
@@ -4302,18 +4328,60 @@ iwx_umac_scan_v14_and_above(struct iwx_softc *sc, int bgscan, uint8_t scan_ver)
                   "scan general parameters v10/v11 must be 36 bytes");
     XYLog("%s\n", __FUNCTION__);
     struct ieee80211com *ic = &sc->sc_ic;
+    struct timeval tv;
+    microtime(&tv);
+    bool directScanValid = (ic->ic_direct_scan_ssid_count > 0 &&
+                            (ic->ic_direct_scan_active ||
+                             (tv.tv_sec - ic->ic_direct_scan_ts) <= 15));
+    if (directScanValid && !ic->ic_direct_scan_active && !bgscan) {
+        ic->ic_direct_scan_active = 1;
+    }
     int scanSSIDLength = ic->ic_des_esslen;
     const uint8_t *scanSSID = ic->ic_des_essid;
-    bool scanActive = scanSSIDLength != 0 && !bgscan;
+    int nDirectSsids = 0;
+    struct iwx_ssid_ie directList[IWX_PROBE_OPTION_MAX];
+    memset(directList, 0, sizeof(directList));
+    if (scanSSIDLength > 0 && scanSSIDLength <= IEEE80211_NWID_LEN && !bgscan) {
+        directList[nDirectSsids].id = IEEE80211_ELEMID_SSID;
+        directList[nDirectSsids].len = (uint8_t)scanSSIDLength;
+        memcpy(directList[nDirectSsids].ssid, scanSSID, scanSSIDLength);
+        nDirectSsids++;
+    }
+    if (directScanValid) {
+        for (uint8_t di = 0; di < ic->ic_direct_scan_ssid_count &&
+                             di < IEEE80211_DIRECT_SCAN_MAX_SSIDS &&
+                             nDirectSsids < IWX_PROBE_OPTION_MAX; di++) {
+            uint8_t dlen = ic->ic_direct_scan_ssids[di].len;
+            if (dlen == 0 || dlen > IEEE80211_NWID_LEN)
+                continue;
+            bool dup = false;
+            for (int dj = 0; dj < nDirectSsids; dj++) {
+                if (directList[dj].len == dlen &&
+                    memcmp(directList[dj].ssid, ic->ic_direct_scan_ssids[di].ssid, dlen) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                directList[nDirectSsids].id = IEEE80211_ELEMID_SSID;
+                directList[nDirectSsids].len = dlen;
+                memcpy(directList[nDirectSsids].ssid, ic->ic_direct_scan_ssids[di].ssid, dlen);
+                nDirectSsids++;
+            }
+        }
+    }
+    bool scanActive = (nDirectSsids > 0);
     int err = 0, async = bgscan;
     struct iwx_scan_req_umac_v14 *req;
     size_t req_len;
     uint16_t gen_flags = 0;
     struct iwx_scan_general_params_v10 *general_params;
     struct iwx_scan_channel_params_v6 *cp;
-    uint32_t suspendTU = bgscan ? 120 : 0;
+    /* Linux iwlwifi IWL_SCAN_TYPE_WILD: suspend_time=30, max_out_of_time=120 (>= passive_dwell=110) */
+    const uint32_t suspendTU = (bgscan && directScanValid) ? 30 : (bgscan ? 120 : 0);
+    const uint32_t maxOutTU = bgscan ? 120 : 0;
     const uint32_t timeout = htole32(suspendTU);
-    const uint32_t maxOut = timeout;
+    const uint32_t maxOut = htole32(maxOutTU);
     struct iwx_host_cmd hcmd = {
         .id = iwx_cmd_id(IWX_SCAN_REQ_UMAC, IWX_LONG_GROUP, 0),
         .len = { 0, },
@@ -4337,6 +4405,8 @@ iwx_umac_scan_v14_and_above(struct iwx_softc *sc, int bgscan, uint8_t scan_ver)
 
     if (!scanActive)
         gen_flags |= IWX_UMAC_SCAN_GEN_FLAGS_V2_FORCE_PASSIVE;
+    else if (nDirectSsids == 1)
+        gen_flags |= IWX_UMAC_SCAN_GEN_FLAGS_V2_USE_ALL_RX_CHAINS;
 
     gen_flags |= IWX_UMAC_SCAN_GEN_FLAGS_V2_PASS_ALL |
     IWX_UMAC_SCAN_GEN_FLAGS_V2_ADAPTIVE_DWELL;
@@ -4351,7 +4421,7 @@ iwx_umac_scan_v14_and_above(struct iwx_softc *sc, int bgscan, uint8_t scan_ver)
         IWX_SCAN_ADWELL_DEFAULT_N_APS_SOCIAL;
     general_params->adwell_default_2g = IWX_SCAN_ADWELL_DEFAULT_LB_N_APS;
     general_params->adwell_default_5g = IWX_SCAN_ADWELL_DEFAULT_HB_N_APS;
-    if (scanActive && scanSSIDLength != 0)
+    if (scanActive)
         general_params->adwell_max_budget =
             cpu_to_le16(IWX_SCAN_ADWELL_MAX_BUDGET_DIRECTED_SCAN);
     else
@@ -4384,10 +4454,8 @@ iwx_umac_scan_v14_and_above(struct iwx_softc *sc, int bgscan, uint8_t scan_ver)
         return err;
     }
     if (scanActive) {
-        req->scan_params.probe_params.direct_scan[0].id = IEEE80211_ELEMID_SSID;
-        req->scan_params.probe_params.direct_scan[0].len = scanSSIDLength;
-        memcpy(req->scan_params.probe_params.direct_scan[0].ssid, scanSSID,
-               scanSSIDLength);
+        for (int di = 0; di < nDirectSsids; di++)
+            req->scan_params.probe_params.direct_scan[di] = directList[di];
     }
 
     cp = &req->scan_params.channel_params;
@@ -4395,7 +4463,14 @@ iwx_umac_scan_v14_and_above(struct iwx_softc *sc, int bgscan, uint8_t scan_ver)
     cp->flags = IWX_SCAN_CHANNEL_FLAG_ENABLE_CHAN_ORDER;
     cp->count = iwx_umac_scan_fill_channels(sc,
                                             (struct iwx_scan_channel_cfg_umac *)cp->channel_config,
-                                            scanActive, bgscan);
+                                            nDirectSsids, bgscan);
+    if (directScanValid) {
+        XYLog("%s: directed scan active=%d nDirect=%d first=[%.*s] bgscan=%d chans=%u\n",
+              __FUNCTION__, scanActive, nDirectSsids,
+              nDirectSsids > 0 ? directList[0].len : 0,
+              nDirectSsids > 0 ? (const char *)directList[0].ssid : "",
+              bgscan, cp->count);
+    }
     sc->sc_pcitag->setProperty("ItlwmScanChannels", static_cast<UInt32>(cp->count), 32);
     sc->sc_pcitag->setProperty("ItlwmScanBuilds", ++sc->sc_scan_builds, 32);
     sc->sc_pcitag->setProperty("ItlwmScanActiveFlag",
@@ -4499,6 +4574,20 @@ iwx_bz_port_scan_abort(struct iwx_softc *sc)
         }
     }
     return 0;
+}
+
+int ItlIwx::
+abortBgScanForDirectedScan()
+{
+    struct iwx_softc *sc = &com;
+    if ((sc->sc_flags & IWX_FLAG_BGSCAN) == 0) {
+        sc->sc_ic.ic_flags &= ~IEEE80211_F_BGSCAN;
+        return 0;
+    }
+    XYLog("%s: aborting passive bgscan for directed scan\n", __FUNCTION__);
+    int err = iwx_scan_abort(sc);
+    sc->sc_ic.ic_flags &= ~IEEE80211_F_BGSCAN;
+    return err;
 }
 
 int ItlIwx::
@@ -6097,6 +6186,8 @@ iwx_bz_port_endscan(struct iwx_softc *sc)
     }
 
     sc->sc_flags &= ~(IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN);
+    ic->ic_direct_scan_active = 0;
+    ic->ic_direct_scan_nchans = 0;
     getMainCommandGate()->commandWakeup(&sc->sc_flags);
     ieee80211_end_scan(&ic->ic_if);
 }
@@ -6159,55 +6250,99 @@ iwx_bz_port_send_update_mcc_cmd(struct iwx_softc *sc, const char *alpha2)
     uint8_t notif_ver;
     int err;
 
-    memset(&mcc_cmd, 0, sizeof(mcc_cmd));
-    mcc_cmd.mcc = htole16(alpha2[0] << 8 | alpha2[1]);
-    if (isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_WIFI_MCC_UPDATE) ||
-        isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_LAR_MULTI_MCC))
-        mcc_cmd.source_id = IWX_MCC_SOURCE_GET_CURRENT;
-    else
-        mcc_cmd.source_id = IWX_MCC_SOURCE_OLD_FW;
+    const bool isExplicitCc = (alpha2[0] >= 'A' && alpha2[0] <= 'Z' &&
+                               alpha2[1] >= 'A' && alpha2[1] <= 'Z' &&
+                               !(alpha2[0] == 'Z' && alpha2[1] == 'Z'));
+    const uint16_t wantMcc = (uint16_t)((alpha2[0] << 8) | alpha2[1]);
+    const uint8_t explicitSources[] = {
+        IWX_MCC_SOURCE_BIOS,
+        IWX_MCC_SOURCE_MCC_API,
+        IWX_MCC_SOURCE_WIFI,
+        IWX_MCC_SOURCE_3G_LTE_HOST,
+    };
+    const int nTries = isExplicitCc ? (int)(sizeof(explicitSources) / sizeof(explicitSources[0])) : 1;
 
-    hcmd.len[0] = sizeof(struct iwx_mcc_update_cmd);
-    hcmd.resp_pkt_len = IWX_CMD_RESP_MAX;
+    for (int ti = 0; ti < nTries; ti++) {
+        memset(&mcc_cmd, 0, sizeof(mcc_cmd));
+        mcc_cmd.mcc = htole16(wantMcc);
+        if (isExplicitCc) {
+            mcc_cmd.source_id = explicitSources[ti];
+        } else if (isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_WIFI_MCC_UPDATE) ||
+            isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_LAR_MULTI_MCC))
+            mcc_cmd.source_id = IWX_MCC_SOURCE_GET_CURRENT;
+        else
+            mcc_cmd.source_id = IWX_MCC_SOURCE_OLD_FW;
 
-    err = iwx_send_cmd(sc, &hcmd);
-    if (err)
-        return err;
+        memset(&hcmd, 0, sizeof(hcmd));
+        hcmd.id = IWX_MCC_UPDATE_CMD;
+        hcmd.flags = IWX_CMD_WANT_RESP;
+        hcmd.data[0] = &mcc_cmd;
+        hcmd.len[0] = sizeof(struct iwx_mcc_update_cmd);
+        hcmd.resp_pkt_len = IWX_CMD_RESP_MAX;
 
-    pkt = hcmd.resp_pkt;
-    if (!pkt || (pkt->hdr.group_id & IWX_CMD_FAILED_MSK)) {
-        err = EIO;
-        goto out;
-    }
-
-    resp_len = iwx_rx_packet_payload_len(pkt);
-    notif_ver = iwx_lookup_notif_ver(sc, IWX_LONG_GROUP,
-                                    IWX_MCC_UPDATE_CMD);
-    if (notif_ver != IWX_FW_CMD_VER_UNKNOWN && notif_ver >= 8) {
-        if (resp_len < sizeof(*resp_v8)) {
-            err = EIO;
-            goto out;
+        err = iwx_send_cmd(sc, &hcmd);
+        if (err) {
+            if (isExplicitCc) continue;
+            return err;
         }
-        resp_v8 = (struct iwx_mcc_update_resp_v8 *)pkt->data;
-        n_channels = le32toh(resp_v8->n_channels);
-        if ((resp_len - sizeof(*resp_v8)) %
-                sizeof(resp_v8->channels[0]) != 0 ||
-            n_channels != (resp_len - sizeof(*resp_v8)) /
-                sizeof(resp_v8->channels[0])) {
+
+        pkt = hcmd.resp_pkt;
+        if (!pkt || (pkt->hdr.group_id & IWX_CMD_FAILED_MSK)) {
+            iwx_free_resp(sc, &hcmd);
             err = EIO;
-            goto out;
+            if (isExplicitCc) continue;
+            return err;
         }
-        /* Regulatory state decides which channels allow active TX. */
-        sc->sc_pcitag->setProperty("ItlwmMccCode",
-            le16toh(resp_v8->mcc), 32);
-        sc->sc_pcitag->setProperty("ItlwmMccStatus",
-            le32toh(resp_v8->status), 32);
-        sc->sc_pcitag->setProperty("ItlwmMccSource",
-            resp_v8->source_id, 32);
-        sc->sc_pcitag->setProperty("ItlwmMccChannels", n_channels, 32);
-        iwx_init_channel_map(sc, NULL, resp_v8->channels, n_channels);
-        goto out;
+
+        resp_len = iwx_rx_packet_payload_len(pkt);
+        notif_ver = iwx_lookup_notif_ver(sc, IWX_LONG_GROUP,
+                                        IWX_MCC_UPDATE_CMD);
+        if (notif_ver != IWX_FW_CMD_VER_UNKNOWN && notif_ver >= 8) {
+            if (resp_len < sizeof(*resp_v8)) {
+                iwx_free_resp(sc, &hcmd);
+                err = EIO;
+                if (isExplicitCc) continue;
+                return err;
+            }
+            resp_v8 = (struct iwx_mcc_update_resp_v8 *)pkt->data;
+            n_channels = le32toh(resp_v8->n_channels);
+            if ((resp_len - sizeof(*resp_v8)) %
+                    sizeof(resp_v8->channels[0]) != 0 ||
+                n_channels != (resp_len - sizeof(*resp_v8)) /
+                    sizeof(resp_v8->channels[0])) {
+                iwx_free_resp(sc, &hcmd);
+                err = EIO;
+                if (isExplicitCc) continue;
+                return err;
+            }
+            uint16_t gotMcc = le16toh(resp_v8->mcc);
+            /* Regulatory state decides which channels allow active TX. */
+            sc->sc_pcitag->setProperty("ItlwmMccCode", gotMcc, 32);
+            sc->sc_pcitag->setProperty("ItlwmMccStatus",
+                le32toh(resp_v8->status), 32);
+            sc->sc_pcitag->setProperty("ItlwmMccSource",
+                resp_v8->source_id, 32);
+            sc->sc_pcitag->setProperty("ItlwmMccChannels", n_channels, 32);
+            iwx_init_channel_map(sc, NULL, resp_v8->channels, n_channels);
+            XYLog("%s: alpha2=%c%c try_src=%u -> mcc=0x%04x (%c%c) status=%u src=%u ch40_passive=%d ch48_passive=%d\n",
+                  __FUNCTION__, alpha2[0], alpha2[1], mcc_cmd.source_id,
+                  gotMcc, (char)(gotMcc >> 8), (char)(gotMcc & 0xff),
+                  le32toh(resp_v8->status), resp_v8->source_id,
+                  (sc->sc_ic.ic_channels[40].ic_flags & IEEE80211_CHAN_PASSIVE) ? 1 : 0,
+                  (sc->sc_ic.ic_channels[48].ic_flags & IEEE80211_CHAN_PASSIVE) ? 1 : 0);
+            iwx_free_resp(sc, &hcmd);
+            if (!isExplicitCc || gotMcc == wantMcc)
+                return 0;
+            continue;
+        }
+        if (isExplicitCc) {
+            iwx_free_resp(sc, &hcmd);
+            return 0;
+        }
+        break;
     }
+    if (isExplicitCc)
+        return 0;
     if (resp_len < sizeof(*resp)) {
         err = EIO;
         goto out;
@@ -6358,6 +6493,13 @@ iwx_bz_port_init_hw(struct iwx_softc *sc)
             XYLog("%s: could not init LAR (error %d)\n",
                    DEVNAME(sc), err);
             goto err;
+        }
+        char cc_arg[4] = {0};
+        if (PE_parse_boot_argn("itlwm_cc", cc_arg, sizeof(cc_arg)) &&
+            cc_arg[0] >= 'A' && cc_arg[0] <= 'Z' &&
+            cc_arg[1] >= 'A' && cc_arg[1] <= 'Z' &&
+            !(cc_arg[0] == 'Z' && cc_arg[1] == 'Z')) {
+            iwx_send_update_mcc_cmd(sc, cc_arg);
         }
     }
 
