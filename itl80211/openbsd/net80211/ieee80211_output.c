@@ -647,14 +647,19 @@ fallback:
         ba = &ni->ni_tx_ba[tid];
         /* GL92/TLC negotiates TX BA in firmware, so no host BA_AGREED
          * transition is expected. Still generate QoS headers (and the per-TID
-         * sequence domain) after authorization: iwx_tx needs the header TID
-         * to reach the station's data queue. EAPOL stays non-QoS above.
+         * sequence domain) once authorized (including open non-WEP networks,
+         * where STA mode never sets ni_port_valid): iwx_tx needs the header
+         * TID to reach the station's data queue. EAPOL stays non-QoS above.
          * Do not fabricate a host BA agreement or schedule host ADDBA retries.
-         * Preserve the existing protected-HT aggregation policy and every
-         * non-offload device's original behavior. */
+         * Preserve WEP/non-RSN WPA1 exclusions and every non-offload device's
+         * original behavior. */
         if ((ic->ic_caps & IEEE80211_C_TX_BA_OFFLOAD) &&
             ic->ic_state == IEEE80211_S_RUN && ni == ic->ic_bss &&
-            ni->ni_port_valid && ieee80211_can_use_ampdu(ic, ni)) {
+            (ni->ni_flags & IEEE80211_NODE_HT) &&
+            (ic->ic_caps & IEEE80211_C_TX_AMPDU) &&
+            !(ic->ic_flags & IEEE80211_F_WEPON) &&
+            (!(ic->ic_flags & IEEE80211_F_RSNON) ||
+             (ni->ni_port_valid && (ni->ni_rsnprotos & IEEE80211_PROTO_RSN)))) {
             hdrlen = sizeof(struct ieee80211_qosframe);
             addqos = 1;
         } else if (ba->ba_state != IEEE80211_BA_AGREED) {

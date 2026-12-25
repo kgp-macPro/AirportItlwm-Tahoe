@@ -88,9 +88,10 @@ void ieee80211_node_trigger_addba_req(ieee80211_node*,int){++requests;}
 const char*ether_sprintf(const uint8_t*){return "mock";}
 '''
 route_pre=r'''
-struct iwx_softc {int first_data_qid=1;struct{int qid=255;}sc_tid_data[8];unsigned txq[32];};
+struct iwx_softc {ieee80211com sc_ic{};int first_data_qid=1;struct{int qid=255;}sc_tid_data[8];unsigned txq[32];};
 struct RouteEnv {bool isBz=true;unsigned fault=0;bool bzDevice(){return isBz;}void bzFail(unsigned r,int){fault=r;}
  int select(iwx_softc*sc,mbuf_t m,ieee80211_node*ni){
+  ieee80211com*ic=&sc->sc_ic;
   auto*wh=mtod(m,ieee80211_frame*);unsigned type=wh->i_fc[0]&IEEE80211_FC0_TYPE_MASK,subtype=wh->i_fc[0]&IEEE80211_FC0_SUBTYPE_MASK;uint8_t tid=0;int qid=0;
 '''+route+'\nreturn qid;}};\n'
 test=r'''
@@ -113,13 +114,29 @@ int main(){unsigned cases=0;
  // claiming BA agreement or scheduling a host ADDBA timer.
  for(unsigned tid=0;tid<4;++tid)for(unsigned ba=0;ba<3;++ba){ieee80211com ic{};ieee80211_node ni{};setup(ic,ni,true);priority=tid;ni.ni_tx_ba[tid].ba_state=ba;ni.ni_qos_txseqs[tid]=4095;auto m=packet();ieee80211_node*out=nullptr;
   assert(ieee80211_encap(&ic.ic_if,&m,&out)==&m&&out==&ni);auto*w=mtod(&m,ieee80211_qosframe*);assert((w->i_fc[0]&IEEE80211_FC0_SUBTYPE_QOS)&&w->i_qos[0]==tid);assert(ni.ni_qos_txseqs[tid]==0&&ni.ni_txseq==4095&&ni.ni_tx_ba[tid].ba_state==ba&&!requests&&!releases);
- iwx_softc sc;for(unsigned t=0;t<8;++t)sc.sc_tid_data[t].qid=t+3;RouteEnv e;assert(e.select(&sc,&m,&ni)==int(tid+3)&&!e.fault);++cases;}
- // No offload bypass of authorization, EAPOL, negotiated QoS, protected-HT
- // policy, station identity or RUN lifetime. Old path remains the fallback.
- for(unsigned mode=0;mode<8;++mode){ieee80211com ic{};ieee80211_node ni{},other{};setup(ic,ni,true);priority=0;
+ iwx_softc sc;sc.sc_ic=ic;for(unsigned t=0;t<8;++t)sc.sc_tid_data[t].qid=t+3;RouteEnv e;assert(e.select(&sc,&m,&ni)==int(tid+3)&&!e.fault);++cases;}
+ // RSN with ni_port_valid==0 must keep even QoS-tagged frames on management queue.
+ {ieee80211com ic{};ieee80211_node ni{};setup(ic,ni,true);auto m=packet();ieee80211_node*out=nullptr;
+  assert(ieee80211_encap(&ic.ic_if,&m,&out)==&m);ni.ni_port_valid=0;
+  iwx_softc sc;sc.sc_ic=ic;sc.sc_tid_data[0].qid=3;RouteEnv e;
+  assert(e.select(&sc,&m,&ni)==sc.first_data_qid&&!e.fault);++cases;}
+ // Open non-WEP HT/QoS networks on BE200 must emit QoS/TID and route to TID
+ // data queues even when ni_port_valid==0 (STA mode never sets it without RSN).
+ for(unsigned tid=0;tid<4;++tid){ieee80211com ic{};ieee80211_node ni{};setup(ic,ni,true);
+  ic.ic_flags&=~IEEE80211_F_RSNON;ni.ni_rsnprotos=0;ni.ni_port_valid=0;priority=tid;
+  auto m=packet();ieee80211_node*out=nullptr;
+  assert(ieee80211_encap(&ic.ic_if,&m,&out)==&m&&out==&ni);
+  auto*w=mtod(&m,ieee80211_qosframe*);assert((w->i_fc[0]&IEEE80211_FC0_SUBTYPE_QOS)&&w->i_qos[0]==tid);
+  iwx_softc sc;sc.sc_ic=ic;for(unsigned t=0;t<8;++t)sc.sc_tid_data[t].qid=t+3;RouteEnv e;
+  assert(e.select(&sc,&m,&ni)==int(tid+3)&&!e.fault);++cases;
+ }
+ // No offload bypass of RSN authorization, EAPOL, negotiated QoS, WEP/WPA1
+ // exclusions, HT capability, station identity or RUN lifetime.
+ for(unsigned mode=0;mode<9;++mode){ieee80211com ic{};ieee80211_node ni{},other{};setup(ic,ni,true);priority=0;
   unsigned type=mode==0?ETHERTYPE_PAE:ETHERTYPE_IP;
   if(mode==1)ni.ni_port_valid=0;if(mode==2)ic.ic_flags&=~IEEE80211_F_QOS;if(mode==3)ni.ni_flags&=~IEEE80211_NODE_QOS;
-  if(mode==4)ni.ni_flags&=~IEEE80211_NODE_HT;if(mode==5)ic.ic_flags&=~IEEE80211_F_RSNON;if(mode==6)ic.ic_state=2;if(mode==7)ic.ic_bss=&other;
+  if(mode==4)ni.ni_flags&=~IEEE80211_NODE_HT;if(mode==5){ic.ic_flags&=~IEEE80211_F_RSNON;ic.ic_flags|=IEEE80211_F_WEPON;ni.ni_port_valid=0;}
+  if(mode==6)ic.ic_state=2;if(mode==7)ic.ic_bss=&other;if(mode==8)ni.ni_rsnprotos=0;
   auto m=packet(type);ieee80211_node*out=nullptr;auto p=ieee80211_encap(&ic.ic_if,&m,&out);
   if(mode==1)assert(!p&&!m.live);else {assert(p==&m);auto*w=mtod(&m,ieee80211_frame*);assert(!(w->i_fc[0]&IEEE80211_FC0_SUBTYPE_QOS));}++cases;
  }
