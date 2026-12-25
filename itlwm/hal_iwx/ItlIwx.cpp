@@ -9592,7 +9592,8 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
             unsigned t=ieee80211_get_qos(wh)&IEEE80211_QOS_TID;
             if (t>=IWX_MAX_TID_COUNT) {mbuf_freem(m);return EINVAL;}
             qid=sc->first_data_qid; // EAPOL/preauthorization uses management queue.
-            if(ni->ni_port_valid && t<IWX_MAX_TID_COUNT && sc->sc_tid_data[t].qid>0 &&
+            if((!(ic->ic_flags & IEEE80211_F_RSNON) || ni->ni_port_valid) &&
+                t<IWX_MAX_TID_COUNT && sc->sc_tid_data[t].qid>0 &&
                 sc->sc_tid_data[t].qid!=IWX_INVALID_QUEUE) qid=sc->sc_tid_data[t].qid;
         }
         if(qid<0 || qid>=nitems(sc->txq)) {mbuf_freem(m);bzFail(21,EINVAL);return EINVAL;}

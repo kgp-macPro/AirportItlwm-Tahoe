@@ -3500,7 +3500,8 @@ iwx_bz_port_tx_fill_cmd(struct iwx_softc *sc, struct iwx_node *in,
     if (iwx_use_mld_api(sc) && (sc->sc_flags & IWX_FLAG_STA_ACTIVE) &&
         !IEEE80211_IS_MULTICAST(wh->i_addr1) &&
         IEEE80211_ADDR_EQ(wh->i_addr1, in->in_macaddr) &&
-        (type != IEEE80211_FC0_TYPE_DATA || !ni->ni_port_valid)) {
+        (type != IEEE80211_FC0_TYPE_DATA ||
+         ((ic->ic_flags & IEEE80211_F_RSNON) && !ni->ni_port_valid))) {
         *flags |= IWX_TX_FLAGS_HIGH_PRI;
         *rate_n_flags = 0;
         return &iwx_rates[min_ridx];
